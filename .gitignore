@@ -1,0 +1,15 @@
+# Node
+node_modules/
+npm-debug.log*
+
+# 构建产物
+main.js
+*.map
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 本地数据
+Memo/
+data.json

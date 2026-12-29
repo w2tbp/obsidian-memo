@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-memo",
+  "name": "Memo · 灵感碎片",
+  "version": "1.0.0",
+  "minAppVersion": "1.4.0",
+  "description": "灵感碎片管理：把闪念存进 Obsidian，用 Syncthing 安全同步。",
+  "author": "w2tbp",
+  "authorUrl": "https://github.com/w2tbp",
+  "isDesktopOnly": false
+}

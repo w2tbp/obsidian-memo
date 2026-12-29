@@ -2,8 +2,8 @@
   "id": "obsidian-memo",
   "name": "Memo · 灵感碎片",
   "version": "1.0.0",
-  "minAppVersion": "1.4.0",
-  "description": "灵感碎片管理：把闪念存进 Obsidian，用 Syncthing 安全同步。",
+  "minAppVersion": "1.6.6",
+  "description": "灵感碎片管理：把闪念存进 Obsidian，纯本地 Markdown 存储。",
   "author": "w2tbp",
   "authorUrl": "https://github.com/w2tbp",
   "isDesktopOnly": false

@@ -1,11 +1,12 @@
 {
   "name": "obsidian-memo",
   "version": "1.0.0",
-  "description": "灵感碎片管理：把闪念存进 Obsidian，用 Syncthing 安全同步。",
+  "description": "灵感碎片管理：把闪念存进 Obsidian，纯本地 Markdown 存储。",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "deploy": "node deploy.mjs",
     "version": "node version-bump.mjs && git add manifest.json versions.json"
   },
   "keywords": [

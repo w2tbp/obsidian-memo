@@ -7,26 +7,60 @@ import {
   TFolder,
   Vault,
 } from "obsidian";
-import {
-  ConflictFile,
-  Memo,
-  ParsedMemoFile,
-} from "./types";
-import { generateUuid, nowUtc, normalizeInput } from "./util";
-
-/** Syncthing 冲突文件的后缀标记 */
-const CONFLICT_MARKER = ".sync-conflict";
+import { Memo, ParsedMemoFile } from "./types";
+import { generateShortId, localDateKey, nowUtc, normalizeInput } from "./util";
 
 /** 本插件写入的 frontmatter 键 */
 const FRONTMATTER_KEYS = ["tags", "createdAt", "updatedAt"];
+
+/** 月份子目录名格式 YYYY-MM */
+const MONTH_DIR_RE = /^\d{4}-\d{2}$/;
+
+/** 文件名：MEMO-YYYY-MM-DD-<短id>.md */
+const FILE_NAME_RE = /^MEMO-\d{4}-\d{2}-\d{2}-(.+)\.md$/;
+
+/** 默认碎片目录 */
+export const DEFAULT_FOLDER_PATH = "Memo";
+
+/** 规范化目录路径：统一斜杠、去掉首尾斜杠；空值返回空串 */
+export function normalizeFolderPath(value: string): string {
+  return normalizePath((value ?? "").trim().replace(/\\/g, "/"));
+}
+
+/** 清理笔记文件名：去掉非法字符并限长 */
+function sanitizeFileName(name: string): string {
+  return (name ?? "")
+    .replace(/[\\/:*?"<>|#^\[\]\r\n]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .slice(0, 60)
+    .trim();
+}
+
+/** 碎片所属月份目录（本地时区 YYYY-MM） */
+function monthFolder(memo: Memo): string {
+  return localDateKey(new Date(memo.createdAt)).slice(0, 7);
+}
+
+/** 碎片文件名：MEMO-YYYY-MM-DD-<id>.md */
+function memoFileName(memo: Memo): string {
+  return `MEMO-${localDateKey(new Date(memo.createdAt))}-${memo.id}.md`;
+}
+
+/** 从文件名提取碎片的 id */
+function idFromFileName(name: string): string {
+  const m = name.match(FILE_NAME_RE);
+  return m ? m[1] : name.replace(/\.md$/, "");
+}
 
 export class MemoStore {
   private vault: Vault;
   private _folderPath: string;
 
-  constructor(private app: App, folderPath = "Memo") {
+  constructor(private app: App, folderPath = DEFAULT_FOLDER_PATH) {
     this.vault = app.vault;
-    this._folderPath = folderPath || "Memo";
+    this._folderPath = normalizeFolderPath(folderPath) || DEFAULT_FOLDER_PATH;
   }
 
   /** 碎片目录，默认 <vault>/Memo；可通过设置修改 */
@@ -35,29 +69,34 @@ export class MemoStore {
   }
 
   set folderPath(value: string) {
-    this._folderPath = value || "Memo";
+    this._folderPath = normalizeFolderPath(value) || DEFAULT_FOLDER_PATH;
   }
 
-  /** 确保碎片目录存在 */
-  async ensureFolder(): Promise<TFolder> {
-    const path = this.folderPath;
-    const existing = this.vault.getAbstractFileByPath(path);
-    if (existing instanceof TFolder) return existing;
-    await this.vault.createFolder(path);
-    return this.vault.getAbstractFileByPath(path) as TFolder;
+  /** 确保目录存在（逐级创建） */
+  async ensureFolder(path = this.folderPath): Promise<void> {
+    let current = "";
+    for (const seg of path.split("/")) {
+      current = current ? `${current}/${seg}` : seg;
+      const existing = this.vault.getAbstractFileByPath(current);
+      if (existing instanceof TFolder) continue;
+      if (existing) throw new Error(`路径 ${current} 已被文件占用`);
+      await this.vault.createFolder(current);
+    }
   }
 
-  /** 列出所有碎片（已解析，按 updatedAt 倒序） */
+  /** 列出所有碎片（遍历月份子目录，按 updatedAt 倒序） */
   async list(): Promise<Memo[]> {
     const folder = this.vault.getAbstractFileByPath(this.folderPath);
     if (!(folder instanceof TFolder)) return [];
     const memos: Memo[] = [];
-    for (const child of folder.children) {
-      if (!(child instanceof TFile)) continue;
-      if (!child.name.endsWith(".md")) continue;
-      if (child.name.includes(CONFLICT_MARKER)) continue; // 冲突文件不进列表
-      const parsed = await this.parseFile(child);
-      if (parsed) memos.push(parsed.memo);
+    for (const month of folder.children) {
+      if (!(month instanceof TFolder) || !MONTH_DIR_RE.test(month.name)) continue;
+      for (const child of month.children) {
+        if (!(child instanceof TFile)) continue;
+        if (!child.name.endsWith(".md")) continue;
+        const parsed = await this.parseFile(child);
+        if (parsed) memos.push(parsed.memo);
+      }
     }
     memos.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return memos;
@@ -74,7 +113,7 @@ export class MemoStore {
     tags: string[]
   ): Promise<{ memo: Memo; file: TFile }> {
     const { content: c, tags: t } = normalizeInput(content, tags);
-    const id = generateUuid();
+    const id = generateShortId();
     const ts = nowUtc();
     const memo: Memo = { id, content: c, tags: t, createdAt: ts, updatedAt: ts };
     const file = await this.writeMemoFile(memo, true);
@@ -104,58 +143,57 @@ export class MemoStore {
     return { memo, file };
   }
 
-  /** 删除一条碎片 */
+  /** 删除一条碎片（移入回收站，可在 Obsidian 设置中还原） */
   async delete(id: string): Promise<void> {
     const file = await this.findFile(id);
     if (!file) throw new Error("这条灵感碎片不存在");
-    await this.vault.delete(file);
+    await this.app.fileManager.trashFile(file);
   }
 
-  /** 随机取一条；没有则返回 null */
-  async random(): Promise<Memo | null> {
-    const memos = await this.list();
-    if (memos.length === 0) return null;
-    return memos[Math.floor(Math.random() * memos.length)];
+  /** 路径是否位于碎片目录内 */
+  isMemoPath(path: string): boolean {
+    return path.startsWith(`${this.folderPath}/`) && path.endsWith(".md");
   }
 
-  /** 按 id 查找文件 */
+  /** 把碎片转为独立笔记（写入指定目录并删除原碎片），返回笔记文件 */
+  async createNote(memo: Memo, folder: string, fileName: string): Promise<TFile> {
+    const dir = normalizeFolderPath(folder);
+    if (dir) await this.ensureFolder(dir);
+    const base = sanitizeFileName(fileName);
+    if (!base) throw new Error("文件名不能为空");
+    const prefix = dir ? `${dir}/` : "";
+    let path = normalizePath(`${prefix}${base}.md`);
+    for (let i = 2; this.vault.getAbstractFileByPath(path); i++) {
+      path = normalizePath(`${prefix}${base} ${i}.md`);
+    }
+    const file = await this.vault.create(path, serializeMemo(memo));
+    await this.delete(memo.id);
+    return file;
+  }
+
+  /** 按 id 查找文件（遍历月份子目录） */
   async findFile(id: string): Promise<TFile | null> {
     const folder = this.vault.getAbstractFileByPath(this.folderPath);
     if (!(folder instanceof TFolder)) return null;
-    const target = `${id}.md`;
-    for (const child of folder.children) {
-      if (child instanceof TFile && child.name === target) return child;
+    for (const month of folder.children) {
+      if (!(month instanceof TFolder) || !MONTH_DIR_RE.test(month.name)) continue;
+      for (const child of month.children) {
+        if (!(child instanceof TFile) || !child.name.endsWith(".md")) continue;
+        if (idFromFileName(child.name) === id) return child;
+      }
     }
     return null;
   }
 
-  /** 检测目录下的同步冲突文件 */
-  async findConflicts(): Promise<ConflictFile[]> {
-    const folder = this.vault.getAbstractFileByPath(this.folderPath);
-    if (!(folder instanceof TFolder)) return [];
-    const conflicts: ConflictFile[] = [];
-    for (const child of folder.children) {
-      if (!(child instanceof TFile)) continue;
-      if (!child.name.includes(CONFLICT_MARKER)) continue;
-      const baseName = child.name.split(CONFLICT_MARKER)[0];
-      const parsed = await this.parseFile(child);
-      conflicts.push({
-        path: child.path,
-        basePath: `${this.folderPath}/${baseName}`,
-        memo: parsed ? parsed.memo : null,
-      });
-    }
-    return conflicts;
-  }
-
-  /** 把 memo 写入文件（返回文件对象） */
+  /** 把 memo 写入文件（按月放入子目录，返回文件对象） */
   private async writeMemoFile(
     memo: Memo,
     isNew: boolean,
     extraFrontmatter: Record<string, unknown> = {}
   ): Promise<TFile> {
-    await this.ensureFolder();
-    const path = normalizePath(`${this.folderPath}/${memo.id}.md`);
+    const dir = normalizePath(`${this.folderPath}/${monthFolder(memo)}`);
+    await this.ensureFolder(dir);
+    const path = normalizePath(`${dir}/${memoFileName(memo)}`);
     const content = serializeMemo(memo, extraFrontmatter);
     const existing = this.vault.getAbstractFileByPath(path);
     if (existing instanceof TFile) {
@@ -166,18 +204,6 @@ export class MemoStore {
       return await this.vault.create(path, content);
     }
     throw new Error("目标文件不存在，无法更新");
-  }
-
-  /** 列出所有已使用的标签及其出现次数 */
-  async listTags(): Promise<Map<string, number>> {
-    const memos = await this.list();
-    const counts = new Map<string, number>();
-    for (const m of memos) {
-      for (const t of m.tags) {
-        counts.set(t, (counts.get(t) ?? 0) + 1);
-      }
-    }
-    return counts;
   }
 }
 
@@ -211,13 +237,13 @@ export async function parseMemoFile(
   file: TFile
 ): Promise<ParsedMemoFile | null> {
   const raw = await app.vault.read(file);
-  return parseMemoContent(raw, file.basename);
+  return parseMemoContent(raw, idFromFileName(file.name));
 }
 
-/** 从原始 markdown 文本解析 memo；id 优先取文件名 */
+/** 从原始 markdown 文本解析 memo；id 优先取文件名中的短 id */
 export function parseMemoContent(
   raw: string,
-  fileBaseName?: string
+  fileId?: string
 ): ParsedMemoFile | null {
   const meta = extractFrontmatter(raw);
   if (!meta) return null;
@@ -242,8 +268,8 @@ export function parseMemoContent(
     return null;
   }
 
-  const content = meta.content.replace(/\s+$/, "");
-  const id = fileBaseName ?? (typeof fm.id === "string" ? fm.id : generateUuid());
+  const content = meta.content.trim();
+  const id = fileId ?? (typeof fm.id === "string" ? fm.id : generateShortId());
   const memo: Memo = {
     id,
     content,
@@ -300,7 +326,7 @@ export function parseSimpleYaml(text: string): Record<string, unknown> {
       continue;
     }
     // 列表项
-    if (/^-\s+/.test(line)) {
+    if (/^-\s+/.test(trimmed)) {
       if (currentListKey === null) {
         // 无 key 的顶层列表，跳过
         i++;

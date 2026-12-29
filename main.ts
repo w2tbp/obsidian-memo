@@ -1,14 +1,26 @@
 // Memo · 灵感碎片 —— Obsidian 插件入口
-import { App, Plugin, PluginSettingTab, Setting, WorkspaceLeaf } from "obsidian";
+import {
+  App,
+  Plugin,
+  PluginSettingTab,
+  Setting,
+  WorkspaceLeaf,
+  WorkspaceParent,
+  WorkspaceSidedock,
+} from "obsidian";
 import { MemoView, MEMO_VIEW_TYPE } from "./src/view";
-import { MemoStore } from "./src/store";
+import {
+  DEFAULT_FOLDER_PATH,
+  MemoStore,
+  normalizeFolderPath,
+} from "./src/store";
 
 interface MemoSettings {
   folderPath: string;
 }
 
 const DEFAULT_SETTINGS: MemoSettings = {
-  folderPath: "Memo",
+  folderPath: DEFAULT_FOLDER_PATH,
 };
 
 export default class MemoPlugin extends Plugin {
@@ -45,6 +57,44 @@ export default class MemoPlugin extends Plugin {
     // 侧边栏图标
     this.addRibbonIcon("sparkles", "打开灵感碎片", () => this.activateView());
 
+    // Markdown 中可用 obsidian://memo-open 链接打开管理页
+    this.registerObsidianProtocolHandler("memo-open", async (params) => {
+      await this.activateView();
+      if (params.new === "1") {
+        this.getMemoView()?.openNewMemo();
+      }
+    });
+
+    // Markdown 中可用 ```memo-card 代码块渲染可点击卡片
+    this.registerMarkdownCodeBlockProcessor("memo-card", (source, el) => {
+      const card = el.createDiv({ cls: "memo-link-card" });
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+
+      const icon = card.createDiv({ cls: "memo-link-card-icon", text: "✨" });
+      icon.setAttribute("aria-hidden", "true");
+
+      const text = card.createDiv({ cls: "memo-link-card-text" });
+      text.createDiv({
+        cls: "memo-link-card-title",
+        text: source.trim() || "灵感碎片",
+      });
+      text.createDiv({
+        cls: "memo-link-card-desc",
+        text: "点击打开灵感碎片管理页",
+      });
+      card.createDiv({ cls: "memo-link-card-arrow", text: "→" });
+
+      const action = () => void this.activateView();
+      card.addEventListener("click", action);
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          action();
+        }
+      });
+    });
+
     // 设置页
     this.addSettingTab(new MemoSettingTab(this.app, this));
   }
@@ -53,32 +103,55 @@ export default class MemoPlugin extends Plugin {
     this.app.workspace.detachLeavesOfType(MEMO_VIEW_TYPE);
   }
 
+  /** 判断 leaf 是否位于左侧或右侧边栏 */
+  private isInSideDock(leaf: WorkspaceLeaf): boolean {
+    const el = (leaf as unknown as { containerEl?: HTMLElement }).containerEl;
+    if (el?.closest(".workspace-left, .workspace-right")) {
+      return true;
+    }
+    let parent: WorkspaceParent | undefined = leaf.parent;
+    while (parent) {
+      if (parent instanceof WorkspaceSidedock) return true;
+      parent = parent.parent;
+    }
+    return false;
+  }
+
   getMemoView(): MemoView | null {
     const leaves = this.app.workspace.getLeavesOfType(MEMO_VIEW_TYPE);
-    if (leaves.length > 0) {
-      return leaves[0].view as MemoView;
-    }
-    return null;
+    const leaf =
+      leaves.find((item) => !this.isInSideDock(item)) ?? leaves[0] ?? null;
+    return leaf ? (leaf.view as MemoView) : null;
   }
 
   async activateView(): Promise<void> {
     const { workspace } = this.app;
-    let leaf: WorkspaceLeaf | null = null;
     const leaves = workspace.getLeavesOfType(MEMO_VIEW_TYPE);
+    // 优先复用中间主区域的视图
+    let leaf = leaves.find((item) => !this.isInSideDock(item)) ?? null;
 
-    if (leaves.length > 0) {
-      leaf = leaves[0];
-    } else {
-      leaf = workspace.getRightLeaf(false);
-      if (!leaf) leaf = workspace.getLeaf(false);
+    if (!leaf) {
+      // 移除历史版本留在侧边栏的视图，避免重复打开
+      for (const old of leaves) old.detach();
+      // 在主区域新建标签页，不覆盖当前正在阅读的笔记
+      leaf = workspace.getLeaf("tab");
       await leaf.setViewState({ type: MEMO_VIEW_TYPE, active: true });
     }
 
     workspace.revealLeaf(leaf);
   }
 
+  /** 目录变更后刷新所有已打开的碎片视图 */
+  refreshViews(): void {
+    for (const leaf of this.app.workspace.getLeavesOfType(MEMO_VIEW_TYPE)) {
+      if (leaf.view instanceof MemoView) void leaf.view.refresh();
+    }
+  }
+
   async loadSettings(): Promise<void> {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    this.settings.folderPath =
+      normalizeFolderPath(this.settings.folderPath) || DEFAULT_FOLDER_PATH;
   }
 
   async saveSettings(): Promise<void> {
@@ -99,22 +172,25 @@ class MemoSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("碎片目录")
-      .setDesc("灵感碎片存放的目录名（相对 vault 根目录）")
+      .setDesc(
+        "灵感碎片存放的目录（相对 vault 根目录），如 Memo 或 Notes/Memo；修改后新碎片立即写入新目录，已有碎片不会移动"
+      )
       .addText((text) =>
         text
-          .setPlaceholder("Memo")
+          .setPlaceholder(DEFAULT_FOLDER_PATH)
           .setValue(this.plugin.settings.folderPath)
           .onChange(async (value) => {
-            const v = value.trim();
-            if (v) {
-              this.plugin.settings.folderPath = v;
-              await this.plugin.saveSettings();
-            }
+            const path = normalizeFolderPath(value);
+            if (!path || path === this.plugin.settings.folderPath) return;
+            this.plugin.settings.folderPath = path;
+            this.plugin.store.folderPath = path;
+            await this.plugin.saveSettings();
+            this.plugin.refreshViews();
           })
       );
 
     containerEl.createEl("p", {
-      text: "提示：每条碎片存为一个独立的 Markdown 文件，frontmatter 记录标签与时间，正文即碎片内容。配合 Syncthing 同步时，插件会自动检测 .sync-conflict 冲突文件并提示处理。",
+      text: "提示：每条碎片存为一个独立的 Markdown 文件，frontmatter 记录标签与时间，正文即碎片内容。",
       cls: "setting-item-description",
     });
   }

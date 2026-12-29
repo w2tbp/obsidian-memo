@@ -1,16 +1,14 @@
-// 通用工具：时间格式化、UUID、字符串统计
+// 通用工具：时间格式化、短 id、字符串统计
 import { MAX_CONTENT_RUNES, MAX_TAG_RUNES, MAX_TAGS } from "./types";
 
-/** 生成 UUID（RFC4122 v4，与 Obsidian 自带的 generateId 无关） */
-export function generateUuid(): string {
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === "x" ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
+/** 生成 8 位十六进制短 ID */
+export function generateShortId(): string {
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** 当前时间，UTC RFC3339 文本，与原项目 formatTime 一致 */
+/** 当前时间，UTC RFC3339 文本 */
 export function nowUtc(): string {
   return new Date().toISOString();
 }
@@ -18,6 +16,11 @@ export function nowUtc(): string {
 /** 计算字符串 Unicode 字符数 */
 export function runeLength(s: string): number {
   return Array.from(s).length;
+}
+
+/** 规范化单个标签：去首尾空白、去掉开头 #、空白转 - */
+export function normalizeTag(raw: string): string {
+  return raw.trim().replace(/^#+/, "").trim().replace(/\s+/g, "-");
 }
 
 /** 校验并规范化正文与标签，返回规范化结果；非法时抛出中文错误信息 */
@@ -33,7 +36,7 @@ export function normalizeInput(
   const normalized: string[] = [];
   const seen = new Set<string>();
   for (const raw of tags) {
-    const tag = raw.trim();
+    const tag = normalizeTag(raw);
     if (tag === "" || seen.has(tag)) continue;
     if (runeLength(tag) > MAX_TAG_RUNES) {
       throw new Error(`单个标签不能超过 ${MAX_TAG_RUNES} 字`);
@@ -60,6 +63,12 @@ export function relativeTime(iso: string): string {
   if (diff < day) return `${Math.floor(diff / hour)} 小时前`;
   if (diff < 7 * day) return `${Math.floor(diff / day)} 天前`;
   return formatDate(iso);
+}
+
+/** 本地时区的 YYYY-MM-DD 文本 */
+export function localDateKey(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 /** 格式化为 YYYY-MM-DD HH:mm */
